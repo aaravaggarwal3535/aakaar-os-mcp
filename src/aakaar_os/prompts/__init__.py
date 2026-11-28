@@ -1,0 +1,1 @@
+# MCP prompt sub-package.
