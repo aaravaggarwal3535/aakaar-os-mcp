@@ -282,13 +282,36 @@ def _filter_kwargs_for_callable(fn: Any, candidate_kwargs: dict[str, Any]) -> di
 
 def _import_training_stack():
     """Import Unsloth BEFORE torch/transformers/trl/peft so its patches attach cleanly."""
-    import unsloth  # noqa: F401
+    try:
+        import unsloth  # noqa: F401
+    except ImportError as exc:
+        if "torchvision" in str(exc).lower() or "nms" in str(exc).lower():
+            try:
+                import torch
+                torch_info = f"torch={torch.__version__}, cuda={torch.version.cuda}"
+            except Exception:
+                torch_info = "torch version unknown"
+            raise RuntimeError(
+                f"PyTorch / torchvision CUDA build mismatch ({torch_info}). "
+                "Default PyPI installs CPU-only torch on Windows. Install matching "
+                "CUDA wheels first, e.g.:\n"
+                '  pip install --force-reinstall --no-deps "torch==2.14.1+cu130" '
+                '"torchvision==0.29.1+cu130" --index-url https://download.pytorch.org/whl/cu130'
+            ) from exc
+        raise
+
     from unsloth import FastLanguageModel, is_bfloat16_supported
     from unsloth.chat_templates import train_on_responses_only
     import torch
     from datasets import Dataset
     from transformers import TrainerCallback, set_seed
     from trl import SFTConfig, SFTTrainer
+
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            f"No CUDA GPU detected by PyTorch (torch={torch.__version__}, "
+            f"cuda={torch.version.cuda}). Unsloth QLoRA requires a CUDA-enabled PyTorch build."
+        )
 
     return {
         "FastLanguageModel": FastLanguageModel,
@@ -596,6 +619,7 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
 
     bf16_ok = bool(is_bfloat16_supported())
     use_eval = eval_ds is not None and len(eval_ds) > 0
+    is_windows = sys.platform == "win32"
     steps_per_epoch = max(1, len(train_ds) // max(1, args.batch_size * args.grad_accum))
     warmup_steps = max(1, int(round(steps_per_epoch * args.epochs * recipe.warmup_ratio)))
     sft_kwargs = {
@@ -607,6 +631,7 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
         "weight_decay": recipe.weight_decay,
         "warmup_steps": warmup_steps,
         "num_train_epochs": args.epochs,
+        "max_steps": args.max_steps if args.max_steps is not None else -1,
         "lr_scheduler_type": "cosine",
         "logging_steps": recipe.logging_steps,
         "save_strategy": "steps",
@@ -626,7 +651,7 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
             if args.wandb
             else None
         ),
-        "dataloader_num_workers": 2,
+        "dataloader_num_workers": 0 if is_windows else 2,
         "remove_unused_columns": True,
         "load_best_model_at_end": use_eval,
         "metric_for_best_model": "eval_loss" if use_eval else None,
@@ -635,7 +660,7 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
         "max_length": args.max_seq_length,
         "max_seq_length": args.max_seq_length,
         "packing": False,
-        "dataset_num_proc": 2,
+        "dataset_num_proc": 1 if is_windows else 2,
     }
     training_args = SFTConfig(**_filter_kwargs_for_callable(SFTConfig, sft_kwargs))
 
@@ -738,6 +763,7 @@ def build_cli_parser(recipe: FinetuneRecipe, description: str) -> argparse.Argum
     p.add_argument("--model-id", type=str, default=recipe.model_id, help=f"HF model ID (default: {recipe.model_id}).")
     p.add_argument("--data", type=str, default="dataset.json", help="Path to OpenAI-format JSONL dataset (default: dataset.json).")
     p.add_argument("--epochs", type=int, default=recipe.num_epochs, help=f"Training epochs (default: {recipe.num_epochs}).")
+    p.add_argument("--max-steps", type=int, default=None, help="Optional fixed max optimizer steps (overrides --epochs when set).")
     p.add_argument("--lr", type=float, default=recipe.learning_rate, help=f"Peak learning rate (default: {recipe.learning_rate}).")
     p.add_argument("--batch-size", type=int, default=recipe.batch_size, help=f"Per-device batch size (default: {recipe.batch_size}).")
     p.add_argument("--grad-accum", type=int, default=recipe.grad_accum_steps, help=f"Gradient accumulation steps (default: {recipe.grad_accum_steps}).")

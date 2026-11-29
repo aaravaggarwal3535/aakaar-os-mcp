@@ -60,8 +60,8 @@ QWEN3_1_7B_RECIPE = FinetuneRecipe(
         "down_proj",
     ),
     load_in_4bit=True,
-    batch_size=4,
-    grad_accum_steps=4,  # Effective batch size = 16 (matched with 9B script)
+    batch_size=2,
+    grad_accum_steps=8,  # Effective batch size = 16 (matched with 9B; safe for 8 GB VRAM)
     learning_rate=2e-4,
     weight_decay=0.01,
     warmup_ratio=0.03,

@@ -204,7 +204,8 @@ def test_graceful_interrupt_callback_triggers_save_and_stop() -> None:
 def test_cli_savepoint_defaults() -> None:
     assert QWEN3_1_7B_RECIPE.save_steps == QWEN3_5_9B_RECIPE.save_steps == 100
     parser = qc.build_cli_parser(QWEN3_1_7B_RECIPE, "test")
-    parsed = parser.parse_args(["--save-steps", "50", "--no-resume"])
+    parsed = parser.parse_args(["--save-steps", "50", "--no-resume", "--max-steps", "10"])
     assert parsed.save_steps == 50
     assert parsed.no_resume is True
     assert parsed.resume_from == "auto"
+    assert parsed.max_steps == 10
