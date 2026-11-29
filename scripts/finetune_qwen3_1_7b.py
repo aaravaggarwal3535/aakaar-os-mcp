@@ -4,7 +4,7 @@ Aakaar OS — QLoRA Fine-Tuning Script for Qwen3-1.7B
 =====================================================
 
 Fine-tunes ``Qwen/Qwen3-1.7B`` on Aakaar OS tool-calling trajectories
-(``dataset.json``: 23,000 JSONL records across 45 OS tools + refusals) using
+(``merged_dataset.jsonl``: 46,500 JSONL records across 74 OS tools + refusals) using
 4-bit NF4 QLoRA via Unsloth + Hugging Face TRL ``SFTTrainer``.
 
 Why Unsloth + TRL (instead of custom CUDA kernels):
@@ -51,7 +51,7 @@ from qlora_common import FinetuneRecipe, build_cli_parser, run_finetune  # noqa:
 QWEN3_1_7B_RECIPE = FinetuneRecipe(
     model_id="Qwen/Qwen3-1.7B",
     short_name="qwen3-1.7b",
-    max_seq_length=4096,  # Covers ~99.5% of dataset.json records (p99 ~3k tokens)
+    max_seq_length=4096,  # Covers ~99.7% of merged_dataset.jsonl records
     lora_rank=32,
     lora_alpha=64,
     lora_dropout=0.0,

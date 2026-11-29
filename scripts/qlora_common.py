@@ -153,7 +153,7 @@ def sanitize_messages_for_qwen(
 
 
 def load_raw_jsonl(path: str | Path) -> list[dict[str, Any]]:
-    """Read and validate raw JSONL records from ``dataset.json``."""
+    """Read and validate raw JSONL records from an OpenAI-format dataset file."""
     dataset_path = Path(path)
     if not dataset_path.exists():
         log.error("Dataset not found: %s", dataset_path)
@@ -1200,7 +1200,7 @@ def build_cli_parser(recipe: FinetuneRecipe, description: str) -> argparse.Argum
     default_effective = recipe.batch_size * recipe.grad_accum_steps
     p = argparse.ArgumentParser(description=description)
     p.add_argument("--model-id", type=str, default=recipe.model_id, help=f"HF model ID (default: {recipe.model_id}).")
-    p.add_argument("--data", type=str, default="dataset.json", help="Path to OpenAI-format JSONL dataset (default: dataset.json).")
+    p.add_argument("--data", type=str, default="merged_dataset.jsonl", help="Path to OpenAI-format JSONL dataset (default: merged_dataset.jsonl).")
     p.add_argument("--epochs", type=int, default=recipe.num_epochs, help=f"Training epochs (default: {recipe.num_epochs}).")
     p.add_argument("--max-steps", type=int, default=None, help="Optional fixed max optimizer steps (overrides --epochs when set).")
     p.add_argument("--lr", type=float, default=recipe.learning_rate, help=f"Peak learning rate (default: {recipe.learning_rate}).")

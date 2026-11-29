@@ -140,7 +140,7 @@ def test_filter_kwargs_for_callable() -> None:
 
 
 def test_stratified_split_covers_all_records_without_overlap() -> None:
-    dataset_path = ROOT / "dataset.json"
+    dataset_path = ROOT / "merged_dataset.jsonl"
     if not dataset_path.exists():
         return
     records = qc.load_raw_jsonl(dataset_path)
@@ -148,7 +148,7 @@ def test_stratified_split_covers_all_records_without_overlap() -> None:
         records, val_fraction=0.02, test_fraction=0.03, seed=42
     )
     assert len(train_r) + len(val_r) + len(test_r) == len(records)
-    assert len({qc.primary_tool_key(r) for r in test_r}) == 46
+    assert len({qc.primary_tool_key(r) for r in test_r}) == 75
 
 
 def test_resolve_resume_checkpoint(tmp_path: Path) -> None:
@@ -208,6 +208,8 @@ def test_cli_savepoint_defaults() -> None:
     assert QWEN3_1_7B_RECIPE.save_steps == QWEN3_5_9B_RECIPE.save_steps == 100
     parser = qc.build_cli_parser(QWEN3_1_7B_RECIPE, "test")
     parsed = parser.parse_args(["--save-steps", "50", "--no-resume", "--max-steps", "10"])
+    assert parsed.data == "merged_dataset.jsonl"
+    assert qc.build_cli_parser(QWEN3_5_9B_RECIPE, "test9b").parse_args([]).data == "merged_dataset.jsonl"
     assert parsed.save_steps == 50
     assert parsed.no_resume is True
     assert parsed.resume_from == "auto"

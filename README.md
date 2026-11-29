@@ -34,8 +34,120 @@ fastmcp call src/aakaar_os/server.py windows.list
 # Open browser GUI (MCP Inspector)
 fastmcp dev inspector src/aakaar_os/server.py
 
-# Run the automated test suite
-pytest tests -v
+# Run the full automated test suite (MCP server, training helpers, benchmark helpers)
+pytest -v
+```
+
+---
+
+## QLoRA Fine-Tuning & MCP Evaluation Workflows
+
+All training recipes share [scripts/qlora_common.py](scripts/qlora_common.py) using [merged_dataset.jsonl](merged_dataset.jsonl) by default (`46,500` trajectories across `74` OS tools + R3 safety confirmations/refusals, deterministic `seed=42` stratified split). Checkpoints and exports go to `outputs/` (gitignored).
+
+### 1. Environment Setup & Dataset Verification
+
+```powershell
+# 1. Install the MCP server package
+pip install -e .
+
+# 2. Install CUDA-enabled PyTorch FIRST (match your driver, e.g. cu126/cu128/cu130)
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+
+# 3. Install Unsloth, TRL, PEFT, BitsAndBytes, and Transformers (>=5.2.0)
+pip install -r scripts/requirements-finetune.txt
+
+# 4. Validate dataset parsing, sanitization, and stratified splits without GPU
+python scripts/finetune_qwen3_1_7b.py --dry-run-data
+python scripts/finetune_qwen3_5_9b.py --dry-run-data
+```
+
+### 2. Start Fine-Tuning From Base Model
+
+Both scripts automatically preload tokenized `int32` buffers onto GPU VRAM (`--gpu-data`) and probe candidate batch sizes (`--auto-batch-size`) while preserving an effective batch size of `16`.
+
+```powershell
+# Fine-tune Qwen/Qwen3-1.7B (4-bit NF4 QLoRA, max_seq_length=4096, >= 8 GB VRAM)
+python scripts/finetune_qwen3_1_7b.py
+
+# Custom output directory (recommended per experiment)
+python scripts/finetune_qwen3_1_7b.py --output-dir outputs/qwen3-1.7b-run-test
+
+# Fine-tune Qwen/Qwen3.5-9B (4-bit NF4 QLoRA, text_only=True, max_seq_length=8192, >= 11 GB VRAM recommended)
+python scripts/finetune_qwen3_5_9b.py
+
+# Qwen3.5-9B on 8 GB GPUs (reduced context/rank) or BF16 LoRA ablation (>= 24 GB VRAM)
+python scripts/finetune_qwen3_5_9b.py --max-seq-length 2048 --lora-rank 16
+python scripts/finetune_qwen3_5_9b.py --no-4bit
+
+# Useful training flags:
+#   --epochs 2 --save-steps 100              # Train multiple epochs / adjust checkpoint interval
+#   --max-steps 50                           # Short smoke test
+#   --no-auto-batch-size --batch-size 4 --grad-accum 4
+#   --no-gpu-data                            # Keep tokenized tensors in pinned CPU RAM
+#   --merge --gguf                           # Merge 16-bit weights & export GGUF (q4_k_m, q8_0)
+```
+
+### 3. Pause, Continue, or Restart Training (`Savepoints`)
+
+- **Pause safely anytime:** Press `Ctrl+C` once during training. The interrupt callback finishes the current optimizer step, saves a checkpoint (rolling last `3` kept by `--save-steps`), writes `training_summary.json` (`"status": "paused"`), and exits cleanly.
+- **Continue training from latest savepoint (`--resume-from auto` default):**
+
+```powershell
+# Automatically resumes from the latest checkpoint-* inside the target --output-dir
+python scripts/finetune_qwen3_1_7b.py --output-dir outputs/qwen3-1.7b-run-test
+python scripts/finetune_qwen3_5_9b.py --output-dir outputs/qwen3.5-9b-aakaar-qlora
+
+# Resume from a specific checkpoint directory explicitly
+python scripts/finetune_qwen3_1_7b.py --output-dir outputs/qwen3-1.7b-run-test --resume-from outputs/qwen3-1.7b-run-test/checkpoint-552
+```
+
+- **Start fresh from the untouched base model** (Hugging Face base weights in cache are never overwritten):
+
+```powershell
+python scripts/finetune_qwen3_1_7b.py --no-resume
+# or use a new --output-dir:
+python scripts/finetune_qwen3_1_7b.py --output-dir outputs/qwen3-1.7b-run2
+```
+
+### 4. Test an Individual Prompt or Tool Call on Live MCP
+
+[scripts/compare_mcp_models.py](scripts/compare_mcp_models.py) connects to `aakaar_os.server:mcp`, retrieves candidate schemas from all `93` live MCP tools, runs Turn-1 tool calling, executes the call on the MCP server, runs Turn-2 grounded answering, and scores accuracy/latency/VRAM. Models run in isolated subprocesses so 8 GB GPUs stay conflict-free across HF and Ollama models.
+
+```powershell
+# Compare original 1.7B, fine-tuned 1.7B, and original 9B on the default CPU/RAM prompt
+python scripts/compare_mcp_models.py
+
+# Test a custom prompt & expected MCP tool
+python scripts/compare_mcp_models.py --prompt "Mute the audio output right now." --expected-tool audio.set_mute
+
+# Test only your fine-tuned model (or specific checkpoint)
+python scripts/compare_mcp_models.py --models finetuned-1.7b --finetuned-1.7b outputs/qwen3-1.7b-run-test --prompt "Set eDP-1 brightness to 60%" --expected-tool display.set_brightness
+
+# Run the built-in 6-tool OS MCP benchmark
+python scripts/compare_mcp_models.py --suite benchmark
+```
+
+> **Note for manual Qwen3 Python inference:** When calling `tokenizer.apply_chat_template(..., add_generation_prompt=True)` directly on `Qwen3-1.7B` checkpoints with `tools=...`, **omit `enable_thinking=False`**. During Qwen3 training, intermediate `<tool_call>` turns follow `<|im_start|>assistant\n` directly without `<think>\n\n</think>\n\n`, whereas forcing `enable_thinking=False` at prompt generation jumps straight into final-reply mode.
+
+### 5. Run the Full 75-Tool Accuracy & Speed Matrix Benchmark
+
+Evaluates `1` unseen prompt from `test_split.jsonl` per trained bucket (`74` OS tools + `1` R3 safety confirmation/refusal = `75` total cases) across `original-1.7b`, `finetuned-1.7b`, and `original-9b`:
+
+```powershell
+# Fast 75-bucket Turn-1 + live MCP execution matrix (~25 min on 8 GB RTX 4060 Laptop GPU)
+python scripts/compare_mcp_models.py --suite all_trained --skip-turn2 --report-out outputs/mcp_75_trained_matrix.json
+
+# Full end-to-end 75-bucket matrix including Turn-2 grounded answer generation
+python scripts/compare_mcp_models.py --suite all_trained --report-out outputs/mcp_75_e2e_matrix.json
+
+# Test N random unseen samples directly from test_split.jsonl
+python scripts/compare_mcp_models.py --test-split outputs/qwen3-1.7b-run-test/test_split.jsonl --limit 20
+
+# Resume a partial benchmark report without re-running completed models
+python scripts/compare_mcp_models.py --suite all_trained --skip-turn2 --resume-report --report-out outputs/mcp_75_trained_matrix.json
+
+# Include a fine-tuned 9B model & switch 9B backend (auto | ollama | hf) or MCP transport (in_memory | stdio)
+python scripts/compare_mcp_models.py --suite all_trained --skip-turn2 --models original-1.7b finetuned-1.7b original-9b finetuned-9b --9b-backend ollama --transport stdio
 ```
 
 ---
