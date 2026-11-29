@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -144,3 +146,65 @@ def test_stratified_split_covers_all_records_without_overlap() -> None:
     )
     assert len(train_r) + len(val_r) + len(test_r) == len(records)
     assert len({qc.primary_tool_key(r) for r in test_r}) == 46
+
+
+def test_resolve_resume_checkpoint(tmp_path: Path) -> None:
+    assert qc.resolve_resume_checkpoint(tmp_path) is None
+
+    (tmp_path / "checkpoint-50").mkdir()
+    (tmp_path / "checkpoint-50" / "trainer_state.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "checkpoint-200").mkdir()
+    (tmp_path / "checkpoint-200" / "trainer_state.json").write_text("{}", encoding="utf-8")
+    # Incomplete checkpoint without trainer_state.json should be ignored
+    (tmp_path / "checkpoint-999").mkdir()
+
+    assert qc.resolve_resume_checkpoint(tmp_path) == str(tmp_path / "checkpoint-200")
+    assert qc.resolve_resume_checkpoint(tmp_path, no_resume=True) is None
+    assert qc.resolve_resume_checkpoint(tmp_path, resume_from=str(tmp_path / "checkpoint-50")) == str(
+        tmp_path / "checkpoint-50"
+    )
+    with pytest.raises(FileNotFoundError):
+        qc.resolve_resume_checkpoint(tmp_path, resume_from=str(tmp_path / "missing"))
+
+
+def test_graceful_interrupt_callback_triggers_save_and_stop() -> None:
+    class _DummyCallbackBase:
+        pass
+
+    class _FakeTrainer:
+        def __init__(self) -> None:
+            self.callbacks = []
+
+        def add_callback(self, cb) -> None:
+            self.callbacks.append(cb)
+
+    class _Control:
+        should_save = False
+        should_training_stop = False
+
+    class _State:
+        global_step = 137
+
+    trainer = _FakeTrainer()
+    cb, restore = qc._install_graceful_interrupt_callback(trainer, _DummyCallbackBase)
+    try:
+        ctrl = _Control()
+        cb.on_step_end(None, _State(), ctrl)
+        assert ctrl.should_save is False
+        assert ctrl.should_training_stop is False
+
+        cb.interrupted = True
+        cb.on_step_end(None, _State(), ctrl)
+        assert ctrl.should_save is True
+        assert ctrl.should_training_stop is True
+    finally:
+        restore()
+
+
+def test_cli_savepoint_defaults() -> None:
+    assert QWEN3_1_7B_RECIPE.save_steps == QWEN3_5_9B_RECIPE.save_steps == 100
+    parser = qc.build_cli_parser(QWEN3_1_7B_RECIPE, "test")
+    parsed = parser.parse_args(["--save-steps", "50", "--no-resume"])
+    assert parsed.save_steps == 50
+    assert parsed.no_resume is True
+    assert parsed.resume_from == "auto"

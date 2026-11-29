@@ -26,6 +26,9 @@ Architecture & Research Considerations (vs ``Qwen3-1.7B``):
     * **Matched Experimental Setup**: Effective batch size is held constant at
       16 (batch=2, grad_accum=8) with the exact same stratified seed=42 splits
       as the 1.7B baseline, with ``max_seq_length=8192`` covering 100% of records.
+    * **Pause & Resume Savepoints**: Saves checkpoints every 100 steps (rolling
+      last 3) plus immediately at step end on Ctrl+C / SIGTERM, and auto-resumes
+      from the latest checkpoint when re-run (use ``--no-resume`` to restart).
 
 Hardware requirements (approximate):
     * 4-bit QLoRA (default): Single GPU with >= 16 GB VRAM (12 GB minimum tight)
@@ -69,7 +72,7 @@ QWEN3_5_9B_RECIPE = FinetuneRecipe(
     warmup_ratio=0.05,
     num_epochs=1,
     logging_steps=25,
-    save_steps=500,
+    save_steps=100,
     val_fraction=0.02,
     test_fraction=0.03,
     seed=42,

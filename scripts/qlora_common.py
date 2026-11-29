@@ -17,6 +17,7 @@ import json
 import logging
 from pathlib import Path
 import random
+import signal
 import sys
 from typing import Any
 
@@ -286,7 +287,7 @@ def _import_training_stack():
     from unsloth.chat_templates import train_on_responses_only
     import torch
     from datasets import Dataset
-    from transformers import set_seed
+    from transformers import TrainerCallback, set_seed
     from trl import SFTConfig, SFTTrainer
 
     return {
@@ -295,10 +296,106 @@ def _import_training_stack():
         "train_on_responses_only": train_on_responses_only,
         "torch": torch,
         "Dataset": Dataset,
+        "TrainerCallback": TrainerCallback,
         "set_seed": set_seed,
         "SFTConfig": SFTConfig,
         "SFTTrainer": SFTTrainer,
     }
+
+
+def resolve_resume_checkpoint(
+    output_dir: Path,
+    resume_from: str | None = None,
+    no_resume: bool = False,
+) -> str | None:
+    """Resolve a checkpoint directory for resuming training, or ``None``.
+
+    When ``no_resume`` is False and ``resume_from`` is omitted or ``"auto"``,
+    scans ``output_dir`` for valid ``checkpoint-<step>`` directories containing
+    ``trainer_state.json`` and returns the latest one.
+    """
+    if no_resume:
+        return None
+    if resume_from and resume_from.lower() != "auto":
+        explicit = Path(resume_from)
+        if not explicit.is_dir():
+            raise FileNotFoundError(f"Resume checkpoint directory not found: {explicit}")
+        return str(explicit)
+    if not output_dir.is_dir():
+        return None
+
+    candidates: list[tuple[int, Path]] = []
+    for entry in output_dir.iterdir():
+        if not entry.is_dir() or not entry.name.startswith("checkpoint-"):
+            continue
+        step_str = entry.name.removeprefix("checkpoint-")
+        if step_str.isdigit() and (entry / "trainer_state.json").is_file():
+            candidates.append((int(step_str), entry))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return str(candidates[-1][1])
+
+
+def _install_graceful_interrupt_callback(trainer: Any, trainer_callback_cls: type[Any]):
+    """Register a callback that saves a checkpoint on Ctrl+C / SIGTERM before stopping."""
+
+    class _GracefulInterruptSaveCallback(trainer_callback_cls):
+        def __init__(self) -> None:
+            self.interrupted = False
+            self._signal_count = 0
+
+        def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+            if self.interrupted:
+                log.warning(
+                    "Saving savepoint checkpoint at step %d before pausing training ...",
+                    state.global_step,
+                )
+                control.should_save = True
+                control.should_training_stop = True
+
+    callback = _GracefulInterruptSaveCallback()
+    tracked_signals = [signal.SIGINT]
+    for sig_name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            tracked_signals.append(sig)
+
+    previous_handlers: dict[int, Any] = {}
+
+    def _handle_signal(signum: int, frame: Any) -> None:
+        callback._signal_count += 1
+        if callback._signal_count == 1:
+            callback.interrupted = True
+            log.warning(
+                "\nPause requested (signal %s) — finishing current optimizer step to save "
+                "checkpoint cleanly. Press Ctrl+C again to force-quit immediately.",
+                signum,
+            )
+            return
+        restore_handlers()
+        prev = previous_handlers.get(signum)
+        if callable(prev):
+            prev(signum, frame)
+        raise KeyboardInterrupt
+
+    def restore_handlers() -> None:
+        for sig, prev in previous_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+
+    for sig in tracked_signals:
+        try:
+            previous_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle_signal)
+        except (ValueError, OSError):
+            pass
+
+    trainer.add_callback(callback)
+    return callback, restore_handlers
 
 
 def _save_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
@@ -409,11 +506,18 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
         _run_dry_data_check(recipe, args, train_recs, val_recs, test_recs)
         return
 
+    resume_ckpt = resolve_resume_checkpoint(
+        output_dir,
+        resume_from=args.resume_from,
+        no_resume=args.no_resume,
+    )
+
     stack = _import_training_stack()
     FastLanguageModel = stack["FastLanguageModel"]
     is_bfloat16_supported = stack["is_bfloat16_supported"]
     train_on_responses_only = stack["train_on_responses_only"]
     Dataset = stack["Dataset"]
+    TrainerCallback = stack["TrainerCallback"]
     set_seed = stack["set_seed"]
     SFTConfig = stack["SFTConfig"]
     SFTTrainer = stack["SFTTrainer"]
@@ -431,6 +535,7 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
         "recipe": asdict(recipe),
         "cli_overrides": vars(args),
         "effective_load_in_4bit": use_4bit,
+        "resumed_from_checkpoint": resume_ckpt,
         "splits": {"train": len(train_recs), "val": len(val_recs), "test": len(test_recs)},
     }
     (output_dir / "run_config.json").write_text(
@@ -504,12 +609,12 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
         "num_train_epochs": args.epochs,
         "lr_scheduler_type": "cosine",
         "logging_steps": recipe.logging_steps,
-        "save_strategy": "steps" if use_eval else "epoch",
-        "save_steps": recipe.save_steps,
+        "save_strategy": "steps",
+        "save_steps": args.save_steps,
         "save_total_limit": 3,
         "eval_strategy": "steps" if use_eval else "no",
         "evaluation_strategy": "steps" if use_eval else "no",
-        "eval_steps": recipe.save_steps if use_eval else None,
+        "eval_steps": args.save_steps if use_eval else None,
         "fp16": not bf16_ok,
         "bf16": bf16_ok,
         "optim": "adamw_8bit",
@@ -555,8 +660,38 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
         )
         _verify_response_masking(trainer, text_tokenizer)
 
-    log.info("Starting %s fine-tuning ...", recipe.short_name)
-    stats = trainer.train()
+    interrupt_cb, restore_signals = _install_graceful_interrupt_callback(trainer, TrainerCallback)
+
+    if resume_ckpt:
+        log.info("Resuming %s fine-tuning from savepoint: %s", recipe.short_name, resume_ckpt)
+    else:
+        log.info("Starting %s fine-tuning (press Ctrl+C to save checkpoint and pause) ...", recipe.short_name)
+
+    try:
+        stats = trainer.train(resume_from_checkpoint=resume_ckpt)
+    finally:
+        restore_signals()
+
+    if interrupt_cb.interrupted:
+        latest_ckpt = resolve_resume_checkpoint(output_dir, no_resume=False)
+        paused_summary = {
+            "status": "paused",
+            "model_id": args.model_id,
+            "quantization": "nf4_4bit_qlora" if use_4bit else "bf16_lora",
+            "global_step": stats.global_step,
+            "train_loss": stats.training_loss,
+            "last_checkpoint": latest_ckpt,
+        }
+        (output_dir / "training_summary.json").write_text(
+            json.dumps(paused_summary, indent=2), encoding="utf-8"
+        )
+        log.info(
+            "Training paused at step %d. Latest savepoint: %s. Re-run the same command to continue.",
+            stats.global_step,
+            latest_ckpt,
+        )
+        return
+
     eval_metrics = trainer.evaluate() if use_eval else {}
 
     log.info("Saving LoRA adapter to %s", output_dir)
@@ -564,6 +699,7 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
     text_tokenizer.save_pretrained(str(output_dir))
 
     summary = {
+        "status": "completed",
         "model_id": args.model_id,
         "quantization": "nf4_4bit_qlora" if use_4bit else "bf16_lora",
         "target_modules": resolved_targets,
@@ -608,11 +744,14 @@ def build_cli_parser(recipe: FinetuneRecipe, description: str) -> argparse.Argum
     p.add_argument("--max-seq-length", type=int, default=recipe.max_seq_length, help=f"Maximum context tokens (default: {recipe.max_seq_length}).")
     p.add_argument("--lora-rank", type=int, default=recipe.lora_rank, help=f"LoRA rank r (default: {recipe.lora_rank}).")
     p.add_argument("--lora-alpha", type=int, default=recipe.lora_alpha, help=f"LoRA alpha (default: {recipe.lora_alpha}).")
+    p.add_argument("--save-steps", type=int, default=recipe.save_steps, help=f"Savepoint & eval interval in steps (default: {recipe.save_steps}).")
     p.add_argument("--val-fraction", type=float, default=recipe.val_fraction, help=f"Stratified validation fraction (default: {recipe.val_fraction}).")
     p.add_argument("--test-fraction", type=float, default=recipe.test_fraction, help=f"Stratified held-out test fraction (default: {recipe.test_fraction}).")
     p.add_argument("--seed", type=int, default=recipe.seed, help=f"Random seed (default: {recipe.seed}).")
     p.add_argument("--output-dir", type=str, default=recipe.output_dir, help=f"Adapter output directory (default: {recipe.output_dir}).")
     p.add_argument("--merged-dir", type=str, default=recipe.merged_dir, help=f"Merged 16-bit output directory (default: {recipe.merged_dir}).")
+    p.add_argument("--resume-from", type=str, default="auto", help="Checkpoint path to resume from, or 'auto' for latest in output-dir (default: auto).")
+    p.add_argument("--no-resume", "--fresh", dest="no_resume", action="store_true", default=False, help="Ignore existing checkpoints in output-dir and start from step 0.")
     p.add_argument("--no-4bit", action="store_true", default=False, help="Disable 4-bit QLoRA and run BF16 LoRA ablation instead.")
     p.add_argument("--train-full-prompt", action="store_true", default=False, help="Compute loss on system/user/tool turns as well (disables assistant-only masking).")
     p.add_argument("--merge", action="store_true", default=False, help="Merge LoRA adapter into 16-bit weights after training.")

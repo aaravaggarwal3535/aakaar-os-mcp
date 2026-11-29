@@ -16,6 +16,9 @@ Why Unsloth + TRL (instead of custom CUDA kernels):
       training matches serving syntax identically.
     * Masks system/user/tool turns with ``train_on_responses_only`` so gradient
       updates focus strictly on assistant tool calls and final responses.
+    * **Pause & Resume Savepoints**: Saves checkpoints every 100 steps (rolling
+      last 3) plus immediately at step end on Ctrl+C / SIGTERM, and auto-resumes
+      from the latest checkpoint when re-run (use ``--no-resume`` to restart).
 
 Hardware requirements (approximate):
     * Single GPU with >= 8 GB VRAM (e.g., RTX 3060/4060, T4)
@@ -64,7 +67,7 @@ QWEN3_1_7B_RECIPE = FinetuneRecipe(
     warmup_ratio=0.03,
     num_epochs=1,
     logging_steps=25,
-    save_steps=500,
+    save_steps=100,
     val_fraction=0.02,
     test_fraction=0.03,
     seed=42,
