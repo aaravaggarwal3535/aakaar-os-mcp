@@ -35,4 +35,5 @@ outputs/
 wandb/
 *.gguf
 llama.cpp/
+unsloth_compiled_cache/
 
