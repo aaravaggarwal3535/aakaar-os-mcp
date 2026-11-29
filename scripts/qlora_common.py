@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+import gc
+import heapq
 import inspect
 import json
 import logging
@@ -328,6 +331,379 @@ def _import_training_stack():
     }
 
 
+def compute_packed_spans(sequences: list[list[int]]) -> tuple[list[int], list[int], list[int], list[int]]:
+    """Flatten ragged token lists into 1D data plus ``(starts, ends, lengths)``."""
+    flat: list[int] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    lengths: list[int] = []
+    offset = 0
+    for seq in sequences:
+        flat.extend(seq)
+        seq_len = len(seq)
+        starts.append(offset)
+        offset += seq_len
+        ends.append(offset)
+        lengths.append(seq_len)
+    return flat, starts, ends, lengths
+
+
+class TensorStoreDataCollator:
+    """Pad pre-tokenized sequences directly from GPU (or pinned CPU) packed buffers."""
+
+    def __init__(
+        self,
+        flat_input_ids: Any,
+        flat_labels: Any,
+        starts: list[int],
+        ends: list[int],
+        lengths: list[int],
+        pad_token_id: int,
+        max_seq_length: int,
+        torch_mod: Any,
+        pad_to_multiple_of: int = 8,
+    ) -> None:
+        self.flat_input_ids = flat_input_ids
+        self.flat_labels = flat_labels
+        self.starts = starts
+        self.ends = ends
+        self.lengths = lengths
+        self.pad_token_id = int(pad_token_id)
+        self.max_seq_length = int(max_seq_length)
+        self._torch = torch_mod
+        self.pad_to_multiple_of = int(pad_to_multiple_of)
+        self.device = flat_input_ids.device
+
+    def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
+        torch = self._torch
+        indices = [int(f["sample_idx"]) for f in features]
+        max_len = max(self.lengths[i] for i in indices)
+        if self.pad_to_multiple_of > 1:
+            mult = self.pad_to_multiple_of
+            max_len = min(self.max_seq_length, ((max_len + mult - 1) // mult) * mult)
+
+        bsz = len(indices)
+        input_ids = torch.full((bsz, max_len), self.pad_token_id, dtype=torch.long, device=self.device)
+        attention_mask = torch.zeros((bsz, max_len), dtype=torch.long, device=self.device)
+        labels = torch.full((bsz, max_len), -100, dtype=torch.long, device=self.device)
+
+        for row, idx in enumerate(indices):
+            start, end = self.starts[idx], self.ends[idx]
+            seq_len = min(max_len, end - start)
+            input_ids[row, :seq_len].copy_(self.flat_input_ids[start : start + seq_len])
+            attention_mask[row, :seq_len] = 1
+            labels[row, :seq_len].copy_(self.flat_labels[start : start + seq_len])
+
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": labels,
+        }
+
+
+def _preload_tokenized_splits(
+    trainer: Any,
+    text_tokenizer: Any,
+    max_seq_length: int,
+    prefer_gpu: bool,
+    torch_mod: Any,
+    dataset_cls: Any,
+) -> tuple[list[int], str]:
+    """Pack tokenized train/eval datasets onto GPU VRAM (or host RAM fallback).
+
+    Eliminates per-step CPU tokenization/padding and host->GPU PCIe transfers
+    when GPU VRAM headroom allows.
+    """
+    train_ds = trainer.train_dataset
+    eval_ds = getattr(trainer, "eval_dataset", None)
+    if train_ds is None or "input_ids" not in train_ds.column_names:
+        return [max_seq_length], "streaming"
+
+    train_ids = train_ds["input_ids"]
+    train_labels = train_ds["labels"] if "labels" in train_ds.column_names else train_ids
+    n_train = len(train_ids)
+
+    all_ids: list[list[int]] = list(train_ids)
+    all_labels: list[list[int]] = list(train_labels)
+
+    n_eval = 0
+    if eval_ds is not None and "input_ids" in eval_ds.column_names:
+        eval_ids = eval_ds["input_ids"]
+        eval_labels = eval_ds["labels"] if "labels" in eval_ds.column_names else eval_ids
+        n_eval = len(eval_ids)
+        all_ids.extend(eval_ids)
+        all_labels.extend(eval_labels)
+
+    flat_ids_list, starts, ends, all_lengths = compute_packed_spans(all_ids)
+    flat_labels_list, _, _, _ = compute_packed_spans(all_labels)
+
+    needed_bytes = len(flat_ids_list) * 4 * 2  # int32 input_ids + int32 labels
+    free_vram, total_vram = torch_mod.cuda.mem_get_info(0)
+
+    target_device = torch_mod.device("cpu")
+    storage_mode = "cpu_packed"
+    if prefer_gpu:
+        # Leave >= 75% of free VRAM for activations and optimizer states.
+        if needed_bytes <= int(free_vram * 0.25):
+            target_device = torch_mod.device("cuda:0")
+            storage_mode = "gpu_vram"
+        else:
+            log.warning(
+                "Tokenized dataset needs %.1f MB (%.1f%% of %.1f MB free VRAM); "
+                "keeping packed buffers in pinned host RAM to preserve batch-size headroom.",
+                needed_bytes / (1024**2),
+                100.0 * needed_bytes / max(1, free_vram),
+                free_vram / (1024**2),
+            )
+
+    flat_ids_t = torch_mod.tensor(flat_ids_list, dtype=torch_mod.int32, device=target_device)
+    flat_labels_t = torch_mod.tensor(flat_labels_list, dtype=torch_mod.int32, device=target_device)
+    pad_id = text_tokenizer.pad_token_id
+    if pad_id is None:
+        pad_id = text_tokenizer.eos_token_id or 0
+
+    trainer.data_collator = TensorStoreDataCollator(
+        flat_input_ids=flat_ids_t,
+        flat_labels=flat_labels_t,
+        starts=starts,
+        ends=ends,
+        lengths=all_lengths,
+        pad_token_id=pad_id,
+        max_seq_length=max_seq_length,
+        torch_mod=torch_mod,
+    )
+
+    train_lengths = all_lengths[:n_train]
+    trainer.train_dataset = dataset_cls.from_dict(
+        {"sample_idx": list(range(n_train)), "length": train_lengths}
+    )
+    if n_eval > 0:
+        eval_lengths = all_lengths[n_train : n_train + n_eval]
+        trainer.eval_dataset = dataset_cls.from_dict(
+            {"sample_idx": list(range(n_train, n_train + n_eval)), "length": eval_lengths}
+        )
+
+    # Ensure Trainer preserves sample_idx/length and skips invalid GPU-tensor pinning.
+    trainer.args.remove_unused_columns = False
+    trainer._signature_columns = ["sample_idx", "length"]
+    trainer.args.dataloader_pin_memory = target_device.type == "cpu"
+
+    log.info(
+        "Preloaded %d train + %d eval tokenized records (%.1f MB int32) on %s (%.1f / %.1f GB free VRAM).",
+        n_train,
+        n_eval,
+        needed_bytes / (1024**2),
+        target_device,
+        torch_mod.cuda.mem_get_info(0)[0] / (1024**3),
+        total_vram / (1024**3),
+    )
+    return train_lengths, storage_mode
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "out of memory" in msg or "cuda error: out of memory" in msg
+
+
+def select_batch_and_grad_accum(
+    best_batch_size: int,
+    effective_batch_size: int,
+) -> tuple[int, int]:
+    """Compute gradient accumulation steps preserving target effective batch size."""
+    bs = max(1, int(best_batch_size))
+    grad_accum = max(1, int(effective_batch_size) // bs)
+    return bs, grad_accum
+
+
+def project_next_batch_vram(
+    peak_history_bytes: list[int],
+    max_allowed_bytes: int,
+    margin: float = 1.15,
+) -> int | None:
+    """Return projected VRAM in bytes if next 2x batch would exceed budget.
+
+    Prevents probing huge batch sizes that trigger silent Windows WDDM
+    shared-system-RAM paging instead of fast CUDA OOM.
+    """
+    if len(peak_history_bytes) < 2:
+        return None
+    prev1 = peak_history_bytes[-1]
+    prev2 = peak_history_bytes[-2]
+    # Doubling batch size (b -> 2b) after (b/2 -> b) adds ~2x the last delta.
+    projected = prev1 + 2 * max(0, prev1 - prev2)
+    if projected > int(max_allowed_bytes * margin):
+        return projected
+    return None
+
+
+def _estimate_worst_seq_length(
+    texts: list[str],
+    tokenizer: Any,
+    max_seq_length: int,
+    sample_longest: int = 16,
+) -> int:
+    """Tokenize only the longest raw strings to bound worst-case sequence length."""
+    if not texts:
+        return max_seq_length
+    longest = heapq.nlargest(sample_longest, texts, key=len)
+    worst = 1
+    for text in longest:
+        encoded = tokenizer(text, add_special_tokens=False)
+        ids = encoded["input_ids"] if isinstance(encoded, dict) else encoded.input_ids
+        if len(ids) > worst:
+            worst = len(ids)
+    return max(1, min(max_seq_length, worst))
+
+
+def _probe_optimal_batch_size(
+    model: Any,
+    max_seq_length: int,
+    worst_seq_length: int,
+    effective_batch_size: int,
+    max_batch_size: int,
+    torch_mod: Any,
+    bf16_ok: bool,
+    fp16_ok: bool,
+    vocab_size: int = 32000,
+    extra_reserve_bytes: int = 0,
+) -> tuple[int, int, list[dict[str, Any]]]:
+    """Probe ascending power-of-2 batch sizes at worst-case sequence length.
+
+    Runs before ``SFTTrainer.__init__`` (while Unsloth gradient checkpointing is
+    active) and caps candidate memory below physical VRAM minus external/WDDM
+    display usage, 8-bit AdamW optimizer states, and any planned GPU dataset
+    preload buffer so training runs fast without OOM or shared-RAM fallback.
+    """
+    worst_len = max(1, min(max_seq_length, int(worst_seq_length)))
+    # Align probe length to Tensor Core multiple of 8, clamped at max_seq_length.
+    probe_len = min(max_seq_length, ((worst_len + 7) // 8) * 8)
+
+    free_bytes, total_bytes = torch_mod.cuda.mem_get_info(0)
+    base_allocated = torch_mod.cuda.memory_allocated(0)
+    external_used = max(0, (total_bytes - free_bytes) - base_allocated)
+    trainable_bytes = sum(
+        p.numel() * p.element_size() for p in model.parameters() if p.requires_grad
+    )
+    optimizer_reserve = int(2.5 * trainable_bytes)
+    fragmentation_reserve = int(0.45 * (1024**3))
+    max_allowed_allocated = max(
+        base_allocated + int(0.5 * (1024**3)),
+        total_bytes
+        - external_used
+        - optimizer_reserve
+        - fragmentation_reserve
+        - max(0, int(extra_reserve_bytes)),
+    )
+
+    candidates: list[int] = []
+    bs = 1
+    while bs <= max_batch_size:
+        candidates.append(bs)
+        bs *= 2
+
+    log.info(
+        "Auto-probing batch size in %s at worst-case seq_len=%d (ceiling=%.2f / %.2f GB VRAM) ...",
+        candidates,
+        probe_len,
+        max_allowed_allocated / (1024**3),
+        total_bytes / (1024**3),
+    )
+
+    amp_dtype = torch_mod.bfloat16 if bf16_ok else (torch_mod.float16 if fp16_ok else None)
+    best_bs = 1
+    probe_results: list[dict[str, Any]] = []
+    peak_history: list[int] = []
+    was_training = model.training
+    model.train()
+
+    for cand in candidates:
+        projected_bytes = project_next_batch_vram(peak_history, max_allowed_allocated)
+        if projected_bytes is not None:
+            log.info(
+                "  batch_size=%-2d -> skipped (projected %.2f GB > %.2f GB ceiling; avoids shared-RAM stall)",
+                cand,
+                projected_bytes / (1024**3),
+                max_allowed_allocated / (1024**3),
+            )
+            probe_results.append(
+                {
+                    "batch_size": cand,
+                    "peak_gb": round(projected_bytes / (1024**3), 3),
+                    "status": "SKIPPED_PROJECTED_OOM",
+                }
+            )
+            break
+
+        torch_mod.cuda.empty_cache()
+        torch_mod.cuda.reset_peak_memory_stats(0)
+        input_ids = None
+        attention_mask = None
+        labels = None
+        outputs = None
+        loss = None
+        try:
+            input_ids = torch_mod.randint(
+                0, max(100, min(vocab_size, 10000)), (cand, probe_len), dtype=torch_mod.long, device="cuda:0"
+            )
+            attention_mask = torch_mod.ones((cand, probe_len), dtype=torch_mod.long, device="cuda:0")
+            labels = input_ids.clone()
+            # Keep last 25% unmasked to match realistic response cross-entropy work.
+            cutoff = max(1, int(probe_len * 0.75))
+            labels[:, :cutoff] = -100
+
+            ctx = (
+                torch_mod.amp.autocast("cuda", dtype=amp_dtype)
+                if amp_dtype is not None
+                else nullcontext()
+            )
+            with ctx:
+                outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
+                loss = outputs.loss
+            loss.backward()
+            torch_mod.cuda.synchronize(0)
+
+            peak_bytes = torch_mod.cuda.max_memory_allocated(0)
+            peak_history.append(peak_bytes)
+            fits = peak_bytes <= max_allowed_allocated
+            status = "OK" if fits else "OVER_BUDGET"
+            log.info(
+                "  batch_size=%-2d -> peak %.2f GB (%.0f%% of %.2f GB) [%s]",
+                cand,
+                peak_bytes / (1024**3),
+                100.0 * peak_bytes / total_bytes,
+                total_bytes / (1024**3),
+                status,
+            )
+            probe_results.append({"batch_size": cand, "peak_gb": round(peak_bytes / (1024**3), 3), "status": status})
+            if fits:
+                best_bs = cand
+            else:
+                break
+        except Exception as exc:
+            if not _is_oom_error(exc):
+                raise
+            log.info("  batch_size=%-2d -> CUDA OOM", cand)
+            probe_results.append({"batch_size": cand, "peak_gb": None, "status": "OOM"})
+            break
+        finally:
+            model.zero_grad(set_to_none=True)
+            del input_ids, attention_mask, labels, outputs, loss
+            gc.collect()
+            torch_mod.cuda.empty_cache()
+
+    if not was_training:
+        model.eval()
+
+    selected_bs, grad_accum = select_batch_and_grad_accum(best_bs, effective_batch_size)
+    log.info(
+        "Auto batch size selected: per_device_batch_size=%d, grad_accum=%d (effective=%d).",
+        selected_bs,
+        grad_accum,
+        selected_bs * grad_accum,
+    )
+    return selected_bs, grad_accum, probe_results
+
+
 def resolve_resume_checkpoint(
     output_dir: Path,
     resume_from: str | None = None,
@@ -625,33 +1001,54 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
         format_record_with_tokenizer(r, template_owner, recipe.disable_thinking)
         for r in train_recs
     ]
+    val_texts = [
+        format_record_with_tokenizer(r, template_owner, recipe.disable_thinking)
+        for r in val_recs
+    ]
     train_ds = Dataset.from_dict({"text": train_texts})
-    eval_ds = (
-        Dataset.from_dict(
-            {
-                "text": [
-                    format_record_with_tokenizer(r, template_owner, recipe.disable_thinking)
-                    for r in val_recs
-                ]
-            }
-        )
-        if val_recs
-        else None
-    )
+    eval_ds = Dataset.from_dict({"text": val_texts}) if val_texts else None
 
     bf16_ok = bool(is_bfloat16_supported())
     forced_fp32 = bool(getattr(model, "_unsloth_forced_float32", False))
     if not bf16_ok and forced_fp32:
         log.info("GPU lacks native bfloat16; keeping float32 path (fp16=False) as requested by Unsloth.")
+
+    selected_bs = args.batch_size
+    selected_grad_accum = args.grad_accum
+    batch_probe: list[dict[str, Any]] = []
+    if args.auto_batch_size:
+        # Probe before SFTTrainer.__init__ because SFTTrainer temporarily
+        # disables model gradient checkpointing until trainer.train() starts.
+        worst_len = _estimate_worst_seq_length(train_texts, text_tokenizer, args.max_seq_length)
+        free_now, _ = torch.cuda.mem_get_info(0)
+        total_chars = sum(len(t) for t in train_texts) + sum(len(t) for t in val_texts)
+        est_data_bytes = (
+            min(int(free_now * 0.25), max(128 * 1024**2, int(total_chars * 2.5)))
+            if args.gpu_data
+            else 0
+        )
+        selected_bs, selected_grad_accum, batch_probe = _probe_optimal_batch_size(
+            model=model,
+            max_seq_length=args.max_seq_length,
+            worst_seq_length=worst_len,
+            effective_batch_size=args.effective_batch_size,
+            max_batch_size=args.max_batch_size,
+            torch_mod=torch,
+            bf16_ok=bf16_ok,
+            fp16_ok=(not bf16_ok) and (not forced_fp32),
+            vocab_size=getattr(text_tokenizer, "vocab_size", 32000),
+            extra_reserve_bytes=est_data_bytes,
+        )
+
     use_eval = eval_ds is not None and len(eval_ds) > 0
     is_windows = sys.platform == "win32"
-    steps_per_epoch = max(1, len(train_ds) // max(1, args.batch_size * args.grad_accum))
+    steps_per_epoch = max(1, len(train_ds) // max(1, selected_bs * selected_grad_accum))
     warmup_steps = max(1, int(round(steps_per_epoch * args.epochs * recipe.warmup_ratio)))
     sft_kwargs = {
         "output_dir": str(output_dir),
-        "per_device_train_batch_size": args.batch_size,
-        "per_device_eval_batch_size": args.batch_size,
-        "gradient_accumulation_steps": args.grad_accum,
+        "per_device_train_batch_size": selected_bs,
+        "per_device_eval_batch_size": selected_bs,
+        "gradient_accumulation_steps": selected_grad_accum,
         "learning_rate": args.lr,
         "weight_decay": recipe.weight_decay,
         "warmup_steps": warmup_steps,
@@ -677,6 +1074,9 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
             else None
         ),
         "dataloader_num_workers": 0 if is_windows else 2,
+        "group_by_length": True,
+        "train_sampling_strategy": "group_by_length",
+        "length_column_name": "length",
         "remove_unused_columns": True,
         "load_best_model_at_end": use_eval,
         "metric_for_best_model": "eval_loss" if use_eval else None,
@@ -709,6 +1109,15 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
             response_part="<|im_start|>assistant\n",
         )
         _verify_response_masking(trainer, text_tokenizer)
+
+    _, storage_mode = _preload_tokenized_splits(
+        trainer=trainer,
+        text_tokenizer=text_tokenizer,
+        max_seq_length=args.max_seq_length,
+        prefer_gpu=args.gpu_data,
+        torch_mod=torch,
+        dataset_cls=Dataset,
+    )
 
     interrupt_cb, restore_signals = _install_graceful_interrupt_callback(trainer, TrainerCallback)
 
@@ -752,6 +1161,10 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
         "status": "completed",
         "model_id": args.model_id,
         "quantization": "nf4_4bit_qlora" if use_4bit else "bf16_lora",
+        "data_storage": storage_mode,
+        "selected_batch_size": trainer.args.per_device_train_batch_size,
+        "selected_grad_accum": trainer.args.gradient_accumulation_steps,
+        "batch_probe": batch_probe,
         "target_modules": resolved_targets,
         "global_step": stats.global_step,
         "train_loss": stats.training_loss,
@@ -784,14 +1197,19 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
 
 def build_cli_parser(recipe: FinetuneRecipe, description: str) -> argparse.ArgumentParser:
     """Create a model-parameterized CLI parser for a training script."""
+    default_effective = recipe.batch_size * recipe.grad_accum_steps
     p = argparse.ArgumentParser(description=description)
     p.add_argument("--model-id", type=str, default=recipe.model_id, help=f"HF model ID (default: {recipe.model_id}).")
     p.add_argument("--data", type=str, default="dataset.json", help="Path to OpenAI-format JSONL dataset (default: dataset.json).")
     p.add_argument("--epochs", type=int, default=recipe.num_epochs, help=f"Training epochs (default: {recipe.num_epochs}).")
     p.add_argument("--max-steps", type=int, default=None, help="Optional fixed max optimizer steps (overrides --epochs when set).")
     p.add_argument("--lr", type=float, default=recipe.learning_rate, help=f"Peak learning rate (default: {recipe.learning_rate}).")
-    p.add_argument("--batch-size", type=int, default=recipe.batch_size, help=f"Per-device batch size (default: {recipe.batch_size}).")
-    p.add_argument("--grad-accum", type=int, default=recipe.grad_accum_steps, help=f"Gradient accumulation steps (default: {recipe.grad_accum_steps}).")
+    p.add_argument("--batch-size", type=int, default=recipe.batch_size, help=f"Manual per-device batch size when --no-auto-batch-size is set (default: {recipe.batch_size}).")
+    p.add_argument("--grad-accum", type=int, default=recipe.grad_accum_steps, help=f"Manual gradient accumulation steps when --no-auto-batch-size is set (default: {recipe.grad_accum_steps}).")
+    p.add_argument("--auto-batch-size", action=argparse.BooleanOptionalAction, default=True, help="Automatically probe GPU VRAM and pick largest safe batch size (default: enabled).")
+    p.add_argument("--effective-batch-size", type=int, default=default_effective, help=f"Target effective batch size preserved via grad_accum during auto probing (default: {default_effective}).")
+    p.add_argument("--max-batch-size", type=int, default=16, help="Upper bound per-device batch size tested by auto probing (default: 16).")
+    p.add_argument("--gpu-data", action=argparse.BooleanOptionalAction, default=True, help="Preload tokenized int32 dataset buffers onto GPU VRAM when headroom allows (default: enabled).")
     p.add_argument("--max-seq-length", type=int, default=recipe.max_seq_length, help=f"Maximum context tokens (default: {recipe.max_seq_length}).")
     p.add_argument("--lora-rank", type=int, default=recipe.lora_rank, help=f"LoRA rank r (default: {recipe.lora_rank}).")
     p.add_argument("--lora-alpha", type=int, default=recipe.lora_alpha, help=f"LoRA alpha (default: {recipe.lora_alpha}).")

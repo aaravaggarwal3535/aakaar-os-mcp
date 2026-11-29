@@ -19,6 +19,11 @@ Why Unsloth + TRL (instead of custom CUDA kernels):
     * **Pause & Resume Savepoints**: Saves checkpoints every 100 steps (rolling
       last 3) plus immediately at step end on Ctrl+C / SIGTERM, and auto-resumes
       from the latest checkpoint when re-run (use ``--no-resume`` to restart).
+    * **GPU-Resident Data & Auto Batch Sizing**: Preloads tokenized ``int32``
+      train/eval buffers directly onto GPU VRAM (``--no-gpu-data`` to disable),
+      enables length grouping, and probes candidate batch sizes at worst-case
+      sequence length to maximize GPU utilization while preserving effective
+      batch size ``16``.
 
 Hardware requirements (approximate):
     * Single GPU with >= 8 GB VRAM (e.g., RTX 3060/4060, T4)

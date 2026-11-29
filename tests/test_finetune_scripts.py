@@ -212,3 +212,73 @@ def test_cli_savepoint_defaults() -> None:
     assert parsed.no_resume is True
     assert parsed.resume_from == "auto"
     assert parsed.max_steps == 10
+    assert parsed.auto_batch_size is True
+    assert parsed.gpu_data is True
+    assert parsed.effective_batch_size == 16
+    assert parsed.max_batch_size == 16
+
+    disabled = parser.parse_args(["--no-auto-batch-size", "--no-gpu-data", "--max-batch-size", "32"])
+    assert disabled.auto_batch_size is False
+    assert disabled.gpu_data is False
+    assert disabled.max_batch_size == 32
+
+
+def test_compute_packed_spans_and_collator_with_real_torch() -> None:
+    torch = pytest.importorskip("torch")
+    seqs = [[10, 20, 30], [40, 50, 60, 70, 80]]
+    lbls = [[-100, 20, 30], [-100, -100, 60, 70, 80]]
+    flat_ids, starts, ends, lengths = qc.compute_packed_spans(seqs)
+    flat_lbls, _, _, _ = qc.compute_packed_spans(lbls)
+
+    assert lengths == [3, 5]
+    collator = qc.TensorStoreDataCollator(
+        flat_input_ids=torch.tensor(flat_ids, dtype=torch.int32),
+        flat_labels=torch.tensor(flat_lbls, dtype=torch.int32),
+        starts=starts,
+        ends=ends,
+        lengths=lengths,
+        pad_token_id=999,
+        max_seq_length=32,
+        torch_mod=torch,
+        pad_to_multiple_of=8,
+    )
+    batch = collator([{"sample_idx": 0}, {"sample_idx": 1}])
+    assert batch["input_ids"].shape == (2, 8)
+    assert batch["input_ids"][0].tolist() == [10, 20, 30, 999, 999, 999, 999, 999]
+    assert batch["attention_mask"][0].tolist() == [1, 1, 1, 0, 0, 0, 0, 0]
+    assert batch["labels"][0].tolist() == [-100, 20, 30, -100, -100, -100, -100, -100]
+    assert batch["labels"][1][:5].tolist() == [-100, -100, 60, 70, 80]
+
+
+def test_select_batch_and_grad_accum_preserves_effective_batch() -> None:
+    assert qc.select_batch_and_grad_accum(1, 16) == (1, 16)
+    assert qc.select_batch_and_grad_accum(4, 16) == (4, 4)
+    assert qc.select_batch_and_grad_accum(8, 16) == (8, 2)
+    assert qc.select_batch_and_grad_accum(16, 16) == (16, 1)
+    assert qc.select_batch_and_grad_accum(32, 16) == (32, 1)
+
+
+def test_estimate_worst_seq_length_bounds_and_samples() -> None:
+    seen: list[str] = []
+
+    def _mock_tok(text: str, add_special_tokens: bool = True):
+        assert add_special_tokens is False
+        seen.append(text)
+        return {"input_ids": list(range(len(text)))}
+
+    texts = ["a" * 10, "b" * 50, "c" * 300, "d" * 200]
+    assert qc._estimate_worst_seq_length(texts, _mock_tok, max_seq_length=256, sample_longest=2) == 256
+    assert seen == ["c" * 300, "d" * 200]
+    assert qc._estimate_worst_seq_length(texts, _mock_tok, max_seq_length=512, sample_longest=2) == 300
+    assert qc._estimate_worst_seq_length([], _mock_tok, max_seq_length=128) == 128
+
+
+def test_project_next_batch_vram_guards_windows_shared_ram_spill() -> None:
+    gb = 1024**3
+    # Fewer than 2 observations never skips.
+    assert qc.project_next_batch_vram([int(2.1 * gb)], max_allowed_bytes=int(5.9 * gb)) is None
+    # bs=2 (2.68 GB) -> bs=4 (3.58 GB) projects bs=8 at ~5.38 GB (< 5.89 * 1.15).
+    assert qc.project_next_batch_vram([int(2.68 * gb), int(3.58 * gb)], int(5.89 * gb)) is None
+    # bs=4 (3.58 GB) -> bs=8 (5.49 GB) projects bs=16 at ~9.31 GB (> 5.89 * 1.15).
+    projected = qc.project_next_batch_vram([int(3.58 * gb), int(5.49 * gb)], int(5.89 * gb))
+    assert projected is not None and projected > int(9.0 * gb)

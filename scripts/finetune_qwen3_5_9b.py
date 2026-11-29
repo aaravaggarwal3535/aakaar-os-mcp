@@ -30,6 +30,10 @@ Architecture & Research Considerations (vs ``Qwen3-1.7B``):
     * **Pause & Resume Savepoints**: Saves checkpoints every 100 steps (rolling
       last 3) plus immediately at step end on Ctrl+C / SIGTERM, and auto-resumes
       from the latest checkpoint when re-run (use ``--no-resume`` to restart).
+    * **GPU-Resident Data & Auto Batch Sizing**: Preloads tokenized ``int32``
+      train/eval buffers onto GPU VRAM when headroom allows, enables length
+      grouping, and probes candidate batch sizes at worst-case sequence length
+      to maximize GPU utilization while preserving effective batch size ``16``.
 
 Hardware requirements (approximate):
     * 4-bit QLoRA (default): Single GPU with >= 12-16 GB VRAM (8 GB laptop GPUs
