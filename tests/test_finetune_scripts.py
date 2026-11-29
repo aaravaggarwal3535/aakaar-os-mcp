@@ -65,6 +65,9 @@ def test_recipes_have_matched_research_baseline() -> None:
         == 16
     )
     assert QWEN3_5_9B_RECIPE.target_modules == "auto_text_linear"
+    assert QWEN3_5_9B_RECIPE.text_only is True
+    assert QWEN3_1_7B_RECIPE.text_only is False
+    assert QWEN3_5_9B_RECIPE.min_vram_gb == 11.0
     assert QWEN3_5_9B_RECIPE.quantization_caveat is not None
 
 

@@ -24,16 +24,18 @@ Architecture & Research Considerations (vs ``Qwen3-1.7B``):
       pass ``--no-4bit`` (requires >= 24 GB VRAM) to run a BF16 LoRA ablation
       for the paper's experimental comparison table.
     * **Matched Experimental Setup**: Effective batch size is held constant at
-      16 (batch=2, grad_accum=8) with the exact same stratified seed=42 splits
-      as the 1.7B baseline, with ``max_seq_length=8192`` covering 100% of records.
+      16 (batch=1, grad_accum=16) with the exact same stratified seed=42 splits
+      as the 1.7B baseline, with ``max_seq_length=8192`` covering 100% of records
+      and ``text_only=True`` skipping unused vision-tower weights in Unsloth.
     * **Pause & Resume Savepoints**: Saves checkpoints every 100 steps (rolling
       last 3) plus immediately at step end on Ctrl+C / SIGTERM, and auto-resumes
       from the latest checkpoint when re-run (use ``--no-resume`` to restart).
 
 Hardware requirements (approximate):
-    * 4-bit QLoRA (default): Single GPU with >= 16 GB VRAM (12 GB minimum tight)
+    * 4-bit QLoRA (default): Single GPU with >= 12-16 GB VRAM (8 GB laptop GPUs
+      will require smaller ``--max-seq-length 2048 --lora-rank 16`` or cloud GPU)
     * BF16 LoRA (``--no-4bit``): Single GPU with >= 24 GB VRAM (RTX 3090/4090/A100)
-    * Requires ``transformers >= 5.0.0`` and up-to-date Unsloth.
+    * Requires ``transformers >= 5.2.0``, CUDA-enabled PyTorch, and latest Unsloth.
 
 Usage:
     pip install -r scripts/requirements-finetune.txt
@@ -65,8 +67,8 @@ QWEN3_5_9B_RECIPE = FinetuneRecipe(
     # excluding vision tower and lm_head.
     target_modules="auto_text_linear",
     load_in_4bit=True,
-    batch_size=2,
-    grad_accum_steps=8,  # Effective batch size = 16 (matched with 1.7B script)
+    batch_size=1,
+    grad_accum_steps=16,  # Effective batch size = 16 (matched with 1.7B; halves peak activation VRAM)
     learning_rate=1e-4,
     weight_decay=0.01,
     warmup_ratio=0.05,
@@ -79,6 +81,8 @@ QWEN3_5_9B_RECIPE = FinetuneRecipe(
     output_dir="outputs/qwen3.5-9b-aakaar-qlora",
     merged_dir="outputs/qwen3.5-9b-aakaar-merged",
     disable_thinking=True,
+    text_only=True,
+    min_vram_gb=11.0,
     quantization_caveat=(
         "Unsloth notes higher quantization sensitivity on Qwen3.5 hybrid "
         "Gated DeltaNet layers under 4-bit NF4. If validation loss diverges "

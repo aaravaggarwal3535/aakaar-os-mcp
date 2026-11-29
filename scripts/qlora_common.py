@@ -90,6 +90,8 @@ class FinetuneRecipe:
     output_dir: str
     merged_dir: str
     disable_thinking: bool = True
+    text_only: bool = False
+    min_vram_gb: float = 0.0
     quantization_caveat: str | None = None
 
 
@@ -547,6 +549,20 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
 
     set_seed(args.seed)
 
+    torch = stack["torch"]
+    gpu_props = torch.cuda.get_device_properties(0)
+    vram_gb = gpu_props.total_memory / (1024**3)
+    log.info("Using GPU: %s (%.1f GB VRAM)", gpu_props.name, vram_gb)
+    if recipe.min_vram_gb > 0 and vram_gb < recipe.min_vram_gb:
+        log.warning(
+            "%s recommends >= %.0f GB VRAM (detected %.1f GB). "
+            "If you hit CUDA OOM, reduce --max-seq-length (e.g. 2048) / --lora-rank (e.g. 16) "
+            "or run on a >= 16 GB GPU.",
+            recipe.short_name,
+            recipe.min_vram_gb,
+            vram_gb,
+        )
+
     # Persist run configuration and held-out test split before training begins.
     output_dir.mkdir(parents=True, exist_ok=True)
     if test_recs:
@@ -566,17 +582,23 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
     )
 
     log.info(
-        "Loading %s (load_in_4bit=%s, max_seq_length=%d) ...",
+        "Loading %s (load_in_4bit=%s, max_seq_length=%d, text_only=%s) ...",
         args.model_id,
         use_4bit,
         args.max_seq_length,
+        recipe.text_only,
     )
-    model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=args.model_id,
-        max_seq_length=args.max_seq_length,
-        load_in_4bit=use_4bit,
-        dtype=None,
+    load_kwargs = _filter_kwargs_for_callable(
+        FastLanguageModel.from_pretrained,
+        {
+            "model_name": args.model_id,
+            "max_seq_length": args.max_seq_length,
+            "load_in_4bit": use_4bit,
+            "dtype": None,
+            "text_only": True if recipe.text_only else None,
+        },
     )
+    model, tokenizer = FastLanguageModel.from_pretrained(**load_kwargs)
 
     # Support both plain PreTrainedTokenizer and Processor (e.g. Qwen3.5 VLM processor).
     text_tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
@@ -618,6 +640,9 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
     )
 
     bf16_ok = bool(is_bfloat16_supported())
+    forced_fp32 = bool(getattr(model, "_unsloth_forced_float32", False))
+    if not bf16_ok and forced_fp32:
+        log.info("GPU lacks native bfloat16; keeping float32 path (fp16=False) as requested by Unsloth.")
     use_eval = eval_ds is not None and len(eval_ds) > 0
     is_windows = sys.platform == "win32"
     steps_per_epoch = max(1, len(train_ds) // max(1, args.batch_size * args.grad_accum))
@@ -640,7 +665,7 @@ def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
         "eval_strategy": "steps" if use_eval else "no",
         "evaluation_strategy": "steps" if use_eval else "no",
         "eval_steps": args.save_steps if use_eval else None,
-        "fp16": not bf16_ok,
+        "fp16": (not bf16_ok) and (not forced_fp32),
         "bf16": bf16_ok,
         "optim": "adamw_8bit",
         "max_grad_norm": 0.3,
