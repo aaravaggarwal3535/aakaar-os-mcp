@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""Shared QLoRA SFT training pipeline for Aakaar OS tool-calling models.
+
+Used by ``scripts/finetune_qwen3_1_7b.py`` and ``scripts/finetune_qwen3_5_9b.py``
+to ensure deterministic dataset splitting, native Jinja chat-template alignment,
+assistant-only loss masking, and reproducible research logging without code
+duplication.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+import inspect
+import json
+import logging
+from pathlib import Path
+import random
+import sys
+from typing import Any
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+log = logging.getLogger("aakaar-finetune")
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are Aakaar OS Assistant, the built-in AI helper for Aakaar OS — "
+    "a Linux desktop operating system. Observe and control the desktop "
+    "accurately through the provided tools, respect safety tiers and "
+    "confirmation tokens, and respond concisely after tool execution."
+)
+
+# Substrings identifying non-backbone modules excluded when discovering text
+# projection layers for unified/VLM checkpoints such as Qwen3.5.
+_EXCLUDED_MODULE_PREFIXES = (
+    "visual",
+    "vision",
+    "multi_modal_projector",
+    "merger",
+    "lm_head",
+    "embed",
+)
+
+# Fallback projections covering both standard Qwen3 and hybrid Gated DeltaNet
+# Qwen3.5 text layers if dynamic discovery yields nothing.
+_FALLBACK_TEXT_LINEAR_MODULES = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_b",
+    "in_proj_a",
+    "out_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+
+
+@dataclass(frozen=True)
+class FinetuneRecipe:
+    """Model-specific hyperparameters and architecture defaults."""
+
+    model_id: str
+    short_name: str
+    max_seq_length: int
+    lora_rank: int
+    lora_alpha: int
+    lora_dropout: float
+    target_modules: tuple[str, ...] | str
+    load_in_4bit: bool
+    batch_size: int
+    grad_accum_steps: int
+    learning_rate: float
+    weight_decay: float
+    warmup_ratio: float
+    num_epochs: int
+    logging_steps: int
+    save_steps: int
+    val_fraction: float
+    test_fraction: float
+    seed: int
+    output_dir: str
+    merged_dir: str
+    disable_thinking: bool = True
+    quantization_caveat: str | None = None
+
+
+def primary_tool_key(record: dict[str, Any]) -> str:
+    """Return the first called tool name for stratified splitting, or ``__no_tool__``."""
+    for msg in record.get("messages", []):
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            first = msg["tool_calls"][0]
+            name = first.get("function", {}).get("name")
+            if name:
+                return str(name)
+    return "__no_tool__"
+
+
+def sanitize_messages_for_qwen(
+    messages: list[dict[str, Any]],
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+) -> list[dict[str, Any]]:
+    """Normalize OpenAI-style messages so Qwen3/3.5 Jinja templates render cleanly.
+
+    Qwen Jinja chat templates expect:
+    1. Every assistant ``tool_calls`` message to have a string ``content`` field
+       (many JSONL logs omit ``content`` when emitting ``tool_calls``).
+    2. ``function.arguments`` to be a dict/mapping rather than a JSON-encoded string.
+    """
+    cleaned: list[dict[str, Any]] = []
+    has_system = any(m.get("role") == "system" for m in messages)
+    if not has_system and system_prompt:
+        cleaned.append({"role": "system", "content": system_prompt})
+
+    for msg in messages:
+        new_msg = dict(msg)
+        if new_msg.get("role") == "assistant" and new_msg.get("content") is None:
+            new_msg["content"] = ""
+
+        tool_calls = new_msg.get("tool_calls")
+        if tool_calls:
+            normalized_calls: list[dict[str, Any]] = []
+            for tc in tool_calls:
+                tc_copy = dict(tc)
+                fn = dict(tc_copy.get("function", {}))
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        fn["arguments"] = json.loads(args)
+                    except json.JSONDecodeError:
+                        pass
+                elif args is None:
+                    fn["arguments"] = {}
+                tc_copy["function"] = fn
+                normalized_calls.append(tc_copy)
+            new_msg["tool_calls"] = normalized_calls
+
+        cleaned.append(new_msg)
+    return cleaned
+
+
+def load_raw_jsonl(path: str | Path) -> list[dict[str, Any]]:
+    """Read and validate raw JSONL records from ``dataset.json``."""
+    dataset_path = Path(path)
+    if not dataset_path.exists():
+        log.error("Dataset not found: %s", dataset_path)
+        sys.exit(1)
+
+    records: list[dict[str, Any]] = []
+    with dataset_path.open("r", encoding="utf-8") as fh:
+        for lineno, line in enumerate(fh, 1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                rec = json.loads(stripped)
+                if not isinstance(rec, dict) or "messages" not in rec:
+                    raise KeyError("missing 'messages' list")
+                rec.setdefault("tools", [])
+                records.append(rec)
+            except (json.JSONDecodeError, KeyError) as exc:
+                log.warning("Skipping line %d: %s", lineno, exc)
+    return records
+
+
+def stratified_train_val_test_split(
+    records: list[dict[str, Any]],
+    val_fraction: float,
+    test_fraction: float,
+    seed: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministically split records stratified by ``primary_tool_key``."""
+    buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        buckets[primary_tool_key(rec)].append(rec)
+
+    rng = random.Random(seed)
+    train_recs: list[dict[str, Any]] = []
+    val_recs: list[dict[str, Any]] = []
+    test_recs: list[dict[str, Any]] = []
+
+    for tool_name in sorted(buckets):
+        group = list(buckets[tool_name])
+        rng.shuffle(group)
+        n_total = len(group)
+        n_test = int(round(n_total * test_fraction)) if test_fraction > 0 else 0
+        n_val = int(round(n_total * val_fraction)) if val_fraction > 0 else 0
+        if test_fraction > 0 and n_total >= 20 and n_test == 0:
+            n_test = 1
+        if val_fraction > 0 and n_total >= 20 and n_val == 0:
+            n_val = 1
+
+        # Keep at least one sample for training if groups are tiny.
+        max_holdout = max(0, n_total - 1)
+        if n_test + n_val > max_holdout:
+            scale = max_holdout / max(1, n_test + n_val)
+            n_test = int(n_test * scale)
+            n_val = max_holdout - n_test
+
+        test_recs.extend(group[:n_test])
+        val_recs.extend(group[n_test : n_test + n_val])
+        train_recs.extend(group[n_test + n_val :])
+
+    rng.shuffle(train_recs)
+    rng.shuffle(val_recs)
+    rng.shuffle(test_recs)
+    return train_recs, val_recs, test_recs
+
+
+def format_record_with_tokenizer(
+    record: dict[str, Any],
+    tokenizer: Any,
+    disable_thinking: bool = True,
+) -> str:
+    """Format one record with the model's own native Jinja ``chat_template``.
+
+    Delegating directly to ``apply_chat_template`` keeps exact parity between
+    model pretraining and serving:
+    - Qwen3 uses JSON payloads inside ``<tool_call>...</tool_call>``.
+    - Qwen3.5 uses XML ``<function=...><parameter=...>`` inside ``<tool_call>``.
+    """
+    messages = sanitize_messages_for_qwen(record["messages"])
+    tools = record.get("tools") or None
+    kwargs: dict[str, Any] = {
+        "tokenize": False,
+        "add_generation_prompt": False,
+    }
+    if tools:
+        kwargs["tools"] = tools
+    if disable_thinking:
+        kwargs["enable_thinking"] = False
+
+    try:
+        rendered = tokenizer.apply_chat_template(messages, **kwargs)
+    except TypeError:
+        # Fallback if a custom tokenizer rejects enable_thinking kwarg.
+        kwargs.pop("enable_thinking", None)
+        rendered = tokenizer.apply_chat_template(messages, **kwargs)
+
+    if isinstance(rendered, list):
+        rendered = rendered[0]
+    return str(rendered)
+
+
+def _discover_text_linear_modules(model: Any) -> list[str]:
+    """Find leaf Linear projection names in the text backbone (excluding vision/lm_head)."""
+    discovered: set[str] = set()
+    for mod_name, module in model.named_modules():
+        lowered_parts = mod_name.lower().split(".")
+        if any(
+            part.startswith(_EXCLUDED_MODULE_PREFIXES) or part in _EXCLUDED_MODULE_PREFIXES
+            for part in lowered_parts
+        ):
+            continue
+        if "Linear" in type(module).__name__:
+            discovered.add(mod_name.rsplit(".", 1)[-1])
+
+    if not discovered:
+        log.warning(
+            "Dynamic text linear discovery found 0 layers; falling back to %s",
+            _FALLBACK_TEXT_LINEAR_MODULES,
+        )
+        return list(_FALLBACK_TEXT_LINEAR_MODULES)
+    return sorted(discovered)
+
+
+def _filter_kwargs_for_callable(fn: Any, candidate_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Keep only kwargs supported by ``fn`` across TRL / Transformers versions."""
+    params = inspect.signature(fn).parameters
+    fields = getattr(fn, "__dataclass_fields__", {})
+    allowed = set(params.keys()) | set(fields.keys())
+    return {k: v for k, v in candidate_kwargs.items() if k in allowed and v is not None}
+
+
+def _import_training_stack():
+    """Import Unsloth BEFORE torch/transformers/trl/peft so its patches attach cleanly."""
+    import unsloth  # noqa: F401
+    from unsloth import FastLanguageModel, is_bfloat16_supported
+    from unsloth.chat_templates import train_on_responses_only
+    import torch
+    from datasets import Dataset
+    from transformers import set_seed
+    from trl import SFTConfig, SFTTrainer
+
+    return {
+        "FastLanguageModel": FastLanguageModel,
+        "is_bfloat16_supported": is_bfloat16_supported,
+        "train_on_responses_only": train_on_responses_only,
+        "torch": torch,
+        "Dataset": Dataset,
+        "set_seed": set_seed,
+        "SFTConfig": SFTConfig,
+        "SFTTrainer": SFTTrainer,
+    }
+
+
+def _save_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _run_dry_data_check(
+    recipe: FinetuneRecipe,
+    args: argparse.Namespace,
+    train_recs: list[dict[str, Any]],
+    val_recs: list[dict[str, Any]],
+    test_recs: list[dict[str, Any]],
+) -> None:
+    """Validate dataset integrity and split coverage without requiring a GPU."""
+    sample_sanitized = sanitize_messages_for_qwen(train_recs[0]["messages"])
+    missing_content_after = sum(
+        1
+        for rec in train_recs
+        for msg in sanitize_messages_for_qwen(rec["messages"])
+        if msg.get("role") == "assistant" and msg.get("content") is None
+    )
+    char_lengths = [len(json.dumps(r, ensure_ascii=False)) for r in train_recs]
+    over_budget = sum(1 for ch in char_lengths if ch > args.max_seq_length * 4)
+
+    log.info("=== DRY RUN DATA REPORT (%s) ===", recipe.short_name)
+    log.info("Dataset path   : %s", args.data)
+    log.info(
+        "Split sizes    : train=%d  val=%d  test=%d  (unique tools=%d)",
+        len(train_recs),
+        len(val_recs),
+        len(test_recs),
+        len({primary_tool_key(r) for r in train_recs}),
+    )
+    log.info(
+        "Record chars   : min=%d  avg=%d  max=%d  est_truncated(>4*max_seq_len)=%d",
+        min(char_lengths),
+        sum(char_lengths) // len(char_lengths),
+        max(char_lengths),
+        over_budget,
+    )
+    log.info("Null assistant content after sanitization: %d", missing_content_after)
+    log.info("Sample role sequence (sanitized): %s", [m["role"] for m in sample_sanitized])
+    log.info("Dry run passed.")
+
+
+def _resolve_target_modules(
+    recipe_targets: tuple[str, ...] | str,
+    model: Any,
+) -> list[str]:
+    if recipe_targets == "auto_text_linear":
+        modules = _discover_text_linear_modules(model)
+        log.info("Discovered %d text linear target modules: %s", len(modules), modules)
+        return modules
+    if isinstance(recipe_targets, str):
+        return [recipe_targets]
+    return list(recipe_targets)
+
+
+def _verify_response_masking(trainer: Any, text_tokenizer: Any) -> tuple[int, int]:
+    """Ensure train_on_responses_only preserves assistant tokens and masks prompts."""
+    if len(trainer.train_dataset) == 0:
+        return 0, 0
+    batch = trainer.data_collator([trainer.train_dataset[0]])
+    labels = batch["labels"][0].tolist()
+    masked = sum(1 for tok in labels if tok == -100)
+    unmasked = len(labels) - masked
+    log.info(
+        "Response-only loss check (sample 0): total=%d  masked(-100)=%d  trained=%d (%.1f%%)",
+        len(labels),
+        masked,
+        unmasked,
+        100.0 * unmasked / max(1, len(labels)),
+    )
+    if unmasked == 0:
+        sample_preview = text_tokenizer.decode(trainer.train_dataset[0]["input_ids"][:120])
+        raise RuntimeError(
+            "All labels in sample 0 were masked (-100) by train_on_responses_only. "
+            f"Verify ChatML markers against template preview:\n{sample_preview}"
+        )
+    return masked, unmasked
+
+
+def run_finetune(recipe: FinetuneRecipe, args: argparse.Namespace) -> None:
+    """Execute data preparation and QLoRA/LoRA fine-tuning for a recipe."""
+    use_4bit = recipe.load_in_4bit and not getattr(args, "no_4bit", False)
+    output_dir = Path(args.output_dir)
+
+    if recipe.quantization_caveat and use_4bit:
+        log.warning("Research note (%s): %s", recipe.short_name, recipe.quantization_caveat)
+
+    log.info("Loading dataset from %s ...", args.data)
+    raw_records = load_raw_jsonl(args.data)
+    if not raw_records:
+        log.error("No valid records loaded from %s", args.data)
+        sys.exit(1)
+
+    train_recs, val_recs, test_recs = stratified_train_val_test_split(
+        raw_records,
+        val_fraction=args.val_fraction,
+        test_fraction=args.test_fraction,
+        seed=args.seed,
+    )
+
+    if args.dry_run_data:
+        _run_dry_data_check(recipe, args, train_recs, val_recs, test_recs)
+        return
+
+    stack = _import_training_stack()
+    FastLanguageModel = stack["FastLanguageModel"]
+    is_bfloat16_supported = stack["is_bfloat16_supported"]
+    train_on_responses_only = stack["train_on_responses_only"]
+    Dataset = stack["Dataset"]
+    set_seed = stack["set_seed"]
+    SFTConfig = stack["SFTConfig"]
+    SFTTrainer = stack["SFTTrainer"]
+
+    set_seed(args.seed)
+
+    # Persist run configuration and held-out test split before training begins.
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if test_recs:
+        test_path = output_dir / "test_split.jsonl"
+        _save_jsonl(test_path, test_recs)
+        log.info("Saved %d held-out test records to %s", len(test_recs), test_path)
+
+    run_config = {
+        "recipe": asdict(recipe),
+        "cli_overrides": vars(args),
+        "effective_load_in_4bit": use_4bit,
+        "splits": {"train": len(train_recs), "val": len(val_recs), "test": len(test_recs)},
+    }
+    (output_dir / "run_config.json").write_text(
+        json.dumps(run_config, indent=2), encoding="utf-8"
+    )
+
+    log.info(
+        "Loading %s (load_in_4bit=%s, max_seq_length=%d) ...",
+        args.model_id,
+        use_4bit,
+        args.max_seq_length,
+    )
+    model, tokenizer = FastLanguageModel.from_pretrained(
+        model_name=args.model_id,
+        max_seq_length=args.max_seq_length,
+        load_in_4bit=use_4bit,
+        dtype=None,
+    )
+
+    # Support both plain PreTrainedTokenizer and Processor (e.g. Qwen3.5 VLM processor).
+    text_tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
+    if text_tokenizer.pad_token is None:
+        text_tokenizer.pad_token = text_tokenizer.eos_token
+    text_tokenizer.padding_side = "right"
+    template_owner = tokenizer if getattr(tokenizer, "chat_template", None) else text_tokenizer
+
+    resolved_targets = _resolve_target_modules(recipe.target_modules, model)
+    model = FastLanguageModel.get_peft_model(
+        model,
+        r=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        lora_dropout=recipe.lora_dropout,
+        target_modules=resolved_targets,
+        bias="none",
+        use_gradient_checkpointing="unsloth",
+        random_state=args.seed,
+    )
+    model.print_trainable_parameters()
+
+    log.info("Formatting %d train and %d val records via native chat_template ...", len(train_recs), len(val_recs))
+    train_texts = [
+        format_record_with_tokenizer(r, template_owner, recipe.disable_thinking)
+        for r in train_recs
+    ]
+    train_ds = Dataset.from_dict({"text": train_texts})
+    eval_ds = (
+        Dataset.from_dict(
+            {
+                "text": [
+                    format_record_with_tokenizer(r, template_owner, recipe.disable_thinking)
+                    for r in val_recs
+                ]
+            }
+        )
+        if val_recs
+        else None
+    )
+
+    bf16_ok = bool(is_bfloat16_supported())
+    use_eval = eval_ds is not None and len(eval_ds) > 0
+    steps_per_epoch = max(1, len(train_ds) // max(1, args.batch_size * args.grad_accum))
+    warmup_steps = max(1, int(round(steps_per_epoch * args.epochs * recipe.warmup_ratio)))
+    sft_kwargs = {
+        "output_dir": str(output_dir),
+        "per_device_train_batch_size": args.batch_size,
+        "per_device_eval_batch_size": args.batch_size,
+        "gradient_accumulation_steps": args.grad_accum,
+        "learning_rate": args.lr,
+        "weight_decay": recipe.weight_decay,
+        "warmup_steps": warmup_steps,
+        "num_train_epochs": args.epochs,
+        "lr_scheduler_type": "cosine",
+        "logging_steps": recipe.logging_steps,
+        "save_strategy": "steps" if use_eval else "epoch",
+        "save_steps": recipe.save_steps,
+        "save_total_limit": 3,
+        "eval_strategy": "steps" if use_eval else "no",
+        "evaluation_strategy": "steps" if use_eval else "no",
+        "eval_steps": recipe.save_steps if use_eval else None,
+        "fp16": not bf16_ok,
+        "bf16": bf16_ok,
+        "optim": "adamw_8bit",
+        "max_grad_norm": 0.3,
+        "seed": args.seed,
+        "report_to": "wandb" if args.wandb else "none",
+        "run_name": (
+            f"aakaar-{recipe.short_name}-{'qlora' if use_4bit else 'bf16lora'}-r{args.lora_rank}"
+            if args.wandb
+            else None
+        ),
+        "dataloader_num_workers": 2,
+        "remove_unused_columns": True,
+        "load_best_model_at_end": use_eval,
+        "metric_for_best_model": "eval_loss" if use_eval else None,
+        "greater_is_better": False if use_eval else None,
+        "dataset_text_field": "text",
+        "max_length": args.max_seq_length,
+        "max_seq_length": args.max_seq_length,
+        "packing": False,
+        "dataset_num_proc": 2,
+    }
+    training_args = SFTConfig(**_filter_kwargs_for_callable(SFTConfig, sft_kwargs))
+
+    trainer_kwargs = {
+        "model": model,
+        "processing_class": text_tokenizer,
+        "tokenizer": text_tokenizer,
+        "train_dataset": train_ds,
+        "eval_dataset": eval_ds,
+        "dataset_text_field": "text",
+        "max_seq_length": args.max_seq_length,
+        "packing": False,
+        "args": training_args,
+    }
+    trainer = SFTTrainer(**_filter_kwargs_for_callable(SFTTrainer.__init__, trainer_kwargs))
+
+    if not args.train_full_prompt:
+        trainer = train_on_responses_only(
+            trainer,
+            instruction_part="<|im_start|>user\n",
+            response_part="<|im_start|>assistant\n",
+        )
+        _verify_response_masking(trainer, text_tokenizer)
+
+    log.info("Starting %s fine-tuning ...", recipe.short_name)
+    stats = trainer.train()
+    eval_metrics = trainer.evaluate() if use_eval else {}
+
+    log.info("Saving LoRA adapter to %s", output_dir)
+    model.save_pretrained(str(output_dir))
+    text_tokenizer.save_pretrained(str(output_dir))
+
+    summary = {
+        "model_id": args.model_id,
+        "quantization": "nf4_4bit_qlora" if use_4bit else "bf16_lora",
+        "target_modules": resolved_targets,
+        "global_step": stats.global_step,
+        "train_loss": stats.training_loss,
+        "metrics": stats.metrics,
+        "eval_metrics": eval_metrics,
+    }
+    (output_dir / "training_summary.json").write_text(
+        json.dumps(summary, indent=2), encoding="utf-8"
+    )
+
+    if args.merge:
+        log.info("Merging adapter into 16-bit weights -> %s", args.merged_dir)
+        model.save_pretrained_merged(
+            args.merged_dir,
+            text_tokenizer,
+            save_method="merged_16bit",
+        )
+
+    if args.gguf:
+        gguf_dir = f"{args.merged_dir}-gguf"
+        log.info("Exporting GGUF quantisations (q4_k_m, q8_0) -> %s", gguf_dir)
+        model.save_pretrained_gguf(
+            gguf_dir,
+            text_tokenizer,
+            quantization_method=["q4_k_m", "q8_0"],
+        )
+
+    log.info("Finished %s fine-tuning cleanly.", recipe.short_name)
+
+
+def build_cli_parser(recipe: FinetuneRecipe, description: str) -> argparse.ArgumentParser:
+    """Create a model-parameterized CLI parser for a training script."""
+    p = argparse.ArgumentParser(description=description)
+    p.add_argument("--model-id", type=str, default=recipe.model_id, help=f"HF model ID (default: {recipe.model_id}).")
+    p.add_argument("--data", type=str, default="dataset.json", help="Path to OpenAI-format JSONL dataset (default: dataset.json).")
+    p.add_argument("--epochs", type=int, default=recipe.num_epochs, help=f"Training epochs (default: {recipe.num_epochs}).")
+    p.add_argument("--lr", type=float, default=recipe.learning_rate, help=f"Peak learning rate (default: {recipe.learning_rate}).")
+    p.add_argument("--batch-size", type=int, default=recipe.batch_size, help=f"Per-device batch size (default: {recipe.batch_size}).")
+    p.add_argument("--grad-accum", type=int, default=recipe.grad_accum_steps, help=f"Gradient accumulation steps (default: {recipe.grad_accum_steps}).")
+    p.add_argument("--max-seq-length", type=int, default=recipe.max_seq_length, help=f"Maximum context tokens (default: {recipe.max_seq_length}).")
+    p.add_argument("--lora-rank", type=int, default=recipe.lora_rank, help=f"LoRA rank r (default: {recipe.lora_rank}).")
+    p.add_argument("--lora-alpha", type=int, default=recipe.lora_alpha, help=f"LoRA alpha (default: {recipe.lora_alpha}).")
+    p.add_argument("--val-fraction", type=float, default=recipe.val_fraction, help=f"Stratified validation fraction (default: {recipe.val_fraction}).")
+    p.add_argument("--test-fraction", type=float, default=recipe.test_fraction, help=f"Stratified held-out test fraction (default: {recipe.test_fraction}).")
+    p.add_argument("--seed", type=int, default=recipe.seed, help=f"Random seed (default: {recipe.seed}).")
+    p.add_argument("--output-dir", type=str, default=recipe.output_dir, help=f"Adapter output directory (default: {recipe.output_dir}).")
+    p.add_argument("--merged-dir", type=str, default=recipe.merged_dir, help=f"Merged 16-bit output directory (default: {recipe.merged_dir}).")
+    p.add_argument("--no-4bit", action="store_true", default=False, help="Disable 4-bit QLoRA and run BF16 LoRA ablation instead.")
+    p.add_argument("--train-full-prompt", action="store_true", default=False, help="Compute loss on system/user/tool turns as well (disables assistant-only masking).")
+    p.add_argument("--merge", action="store_true", default=False, help="Merge LoRA adapter into 16-bit weights after training.")
+    p.add_argument("--gguf", action="store_true", default=False, help="Export GGUF quantisations (q4_k_m, q8_0) after training.")
+    p.add_argument("--wandb", action="store_true", default=False, help="Log training metrics to Weights & Biases.")
+    p.add_argument("--dry-run-data", action="store_true", default=False, help="Validate dataset, sanitization, and stratified splits without GPU or model download.")
+    return p

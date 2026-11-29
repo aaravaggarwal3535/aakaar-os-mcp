@@ -29,3 +29,10 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# Fine-tuning checkpoints, exports, and logs
+outputs/
+wandb/
+*.gguf
+llama.cpp/
+
